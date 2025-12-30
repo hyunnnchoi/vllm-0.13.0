@@ -122,15 +122,17 @@ __global__ void copy_blocks_mla_kernel(
 namespace vllm {
 
 // Used to copy/convert one element
+// Uses inv_scale (reciprocal) for FP8 quantization to avoid per-element
+// division
 template <typename OutT, typename InT, Fp8KVCacheDataType kv_dt>
 struct CopyWithScaleOp {
-  float scale;
+  float inv_scale;
 
   __device__ __forceinline__ void operator()(OutT& dst, const InT src) const {
     if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
       dst = static_cast<OutT>(src);
     } else {
-      dst = fp8::scaled_convert<OutT, InT, kv_dt>(src, scale);
+      dst = fp8::scaled_convert_inv<OutT, InT, kv_dt>(src, inv_scale);
     }
   }
 };
@@ -180,10 +182,13 @@ __global__ void reshape_and_cache_kernel(
       block_offset;
 
   constexpr int VEC_SIZE = (sizeof(scalar_t) == 2) ? 8 : 4;
-  float k_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : *k_scale;
-  CopyWithScaleOp<cache_t, scalar_t, kv_dt> k_op{k_scale_val};
-  float v_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : *v_scale;
-  CopyWithScaleOp<cache_t, scalar_t, kv_dt> v_op{v_scale_val};
+  // Compute inverse scale once (multiply is ~20x faster than divide)
+  float k_inv_scale =
+      (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : (1.0f / *k_scale);
+  CopyWithScaleOp<cache_t, scalar_t, kv_dt> k_op{k_inv_scale};
+  float v_inv_scale =
+      (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : (1.0f / *v_scale);
+  CopyWithScaleOp<cache_t, scalar_t, kv_dt> v_op{v_inv_scale};
 
   vectorize_with_alignment<VEC_SIZE>(key_src, key_dst, x, 0, 1, k_op);
 
@@ -229,11 +234,14 @@ __global__ void reshape_and_cache_flash_kernel(
   // this is true for the NHD layout where `head_stride == head_size`
   const bool is_contiguous_heads = (head_stride == head_size);
 
-  float k_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : *k_scale;
-  float v_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : *v_scale;
+  // Compute inverse scale once (multiply is ~20x faster than divide)
+  float k_inv_scale =
+      (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : (1.0f / *k_scale);
+  float v_inv_scale =
+      (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : (1.0f / *v_scale);
   constexpr int VEC_SIZE = (sizeof(scalar_t) == 2) ? 8 : 4;
-  CopyWithScaleOp<cache_t, scalar_t, kv_dt> k_op{k_scale_val};
-  CopyWithScaleOp<cache_t, scalar_t, kv_dt> v_op{v_scale_val};
+  CopyWithScaleOp<cache_t, scalar_t, kv_dt> k_op{k_inv_scale};
+  CopyWithScaleOp<cache_t, scalar_t, kv_dt> v_op{v_inv_scale};
   if (is_contiguous_heads) {
     // NHD layout
     // kv cache: [num_blocks, block_size, num_heads, head_size]
@@ -295,6 +303,10 @@ __global__ void concat_and_cache_mla_kernel(
   const int64_t block_idx = slot_idx / block_size;
   const int64_t block_offset = slot_idx % block_size;
 
+  // Compute inverse scale once (multiply is ~20x faster than divide)
+  const float inv_scale =
+      (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : (1.0f / *scale);
+
   auto copy = [&](const scalar_t* __restrict__ src, cache_t* __restrict__ dst,
                   int src_stride, int dst_stride, int size, int offset) {
     for (int i = threadIdx.x; i < size; i += blockDim.x) {
@@ -304,8 +316,8 @@ __global__ void concat_and_cache_mla_kernel(
       if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
         dst[dst_idx] = src[src_idx];
       } else {
-        dst[dst_idx] =
-            fp8::scaled_convert<cache_t, scalar_t, kv_dt>(src[src_idx], *scale);
+        dst[dst_idx] = fp8::scaled_convert_inv<cache_t, scalar_t, kv_dt>(
+            src[src_idx], inv_scale);
       }
     }
   };
