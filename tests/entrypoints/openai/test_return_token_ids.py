@@ -3,9 +3,8 @@
 
 import pytest
 
+from tests.utils import RemoteOpenAIServer
 from vllm.tokenizers import get_tokenizer
-
-from ...utils import RemoteOpenAIServer
 
 MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 
