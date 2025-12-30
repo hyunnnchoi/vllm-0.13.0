@@ -510,6 +510,45 @@ __inline__ __device__ float4 scaled_vec_conversion<float4, uint32_t>(
   float4 res = make_float4(tmp.x.x, tmp.x.y, tmp.y.x, tmp.y.y);
   return res;
 }
+
+// ============================================================================
+// Inverse-scale versions for quantization (HP -> FP8)
+// These use multiplication by inv_scale instead of division by scale
+// for better performance (multiply is ~20x faster than divide on CUDA)
+// ============================================================================
+
+// half -> fp8 (with inv_scale, uses multiply)
+__inline__ __device__ uint8_t scaled_vec_conversion_inv_half_to_fp8(
+    const uint16_t& a, const float inv_scale,
+    const __nv_fp8_interpretation_t fp8_type) {
+  __nv_fp8_storage_t res = __nv_cvt_float_to_fp8(half_to_float(a) * inv_scale,
+                                                 __NV_SATFINITE, fp8_type);
+  return (uint8_t)res;
+}
+
+// bf16 -> fp8 (with inv_scale, uses multiply)
+__inline__ __device__ uint8_t scaled_vec_conversion_inv_bf16_to_fp8(
+    const __nv_bfloat16& a, const float inv_scale,
+    const __nv_fp8_interpretation_t fp8_type) {
+    #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+  assert(false);
+  return 0;
+    #else
+  __nv_fp8_storage_t res = __nv_cvt_float_to_fp8(
+      __bfloat162float(a) * inv_scale, __NV_SATFINITE, fp8_type);
+  return (uint8_t)res;
+    #endif
+}
+
+// float -> fp8 (with inv_scale, uses multiply)
+__inline__ __device__ uint8_t scaled_vec_conversion_inv_float_to_fp8(
+    const float& a, const float inv_scale,
+    const __nv_fp8_interpretation_t fp8_type) {
+  __nv_fp8_storage_t res =
+      __nv_cvt_float_to_fp8(a * inv_scale, __NV_SATFINITE, fp8_type);
+  return (uint8_t)res;
+}
+
   #endif  // ENABLE_FP8
 
 template <typename Tout, typename Tin, Fp8KVCacheDataType kv_dt>
@@ -532,6 +571,38 @@ __inline__ __device__ Tout scaled_convert(const Tin& x, const float scale) {
     return scaled_vec_conversion<Tout, Tin>(x, scale, __NV_E4M3);
   } else if constexpr (kv_dt == Fp8KVCacheDataType::kFp8E5M2) {
     return scaled_vec_conversion<Tout, Tin>(x, scale, __NV_E5M2);
+  }
+  #endif
+  assert(false);
+  __builtin_unreachable();  // Suppress missing return statement warning
+}
+
+// Inverse-scale version of scaled_convert for FP8 quantization (HP -> FP8)
+// Uses multiplication by inv_scale instead of division by scale
+template <typename Tout, typename Tin, Fp8KVCacheDataType kv_dt>
+__inline__ __device__ Tout scaled_convert_inv(const Tin& x,
+                                              const float inv_scale) {
+  #ifdef ENABLE_FP8
+  static_assert(std::is_same<Tout, uint8_t>::value,
+                "scaled_convert_inv only supports FP8 output (uint8_t)");
+
+  __nv_fp8_interpretation_t fp8_type;
+  if constexpr (kv_dt == Fp8KVCacheDataType::kFp8E4M3) {
+    fp8_type = __NV_E4M3;
+  } else if constexpr (kv_dt == Fp8KVCacheDataType::kFp8E5M2) {
+    fp8_type = __NV_E5M2;
+  } else {
+    assert(false);
+    __builtin_unreachable();
+  }
+
+  // Dispatch based on input type
+  if constexpr (std::is_same<Tin, uint16_t>::value) {
+    return scaled_vec_conversion_inv_half_to_fp8(x, inv_scale, fp8_type);
+  } else if constexpr (std::is_same<Tin, __nv_bfloat16>::value) {
+    return scaled_vec_conversion_inv_bf16_to_fp8(x, inv_scale, fp8_type);
+  } else if constexpr (std::is_same<Tin, float>::value) {
+    return scaled_vec_conversion_inv_float_to_fp8(x, inv_scale, fp8_type);
   }
   #endif
   assert(false);

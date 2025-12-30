@@ -610,6 +610,143 @@ scaled_vec_conversion<uint32_t, float4>(const float4& a, float scale) {
   tmp.ui16[1] = scaled_vec_conversion<uint16_t, float2>({a.z, a.w}, scale);
   return tmp.ui32;
 }
+
+// =======================================================================
+// Inverse-scale versions (multiply by inv_scale instead of divide by scale)
+// These avoid per-element division for better performance.
+// =======================================================================
+
+template <typename Tout, typename Tin>
+__inline__ __device__ Tout scaled_vec_conversion_inv(const Tin& x,
+                                                     float inv_scale);
+
+// float -> fp8 (inv_scale version)
+template <>
+__inline__ __device__ uint8_t
+scaled_vec_conversion_inv<uint8_t, float>(const float& a, float inv_scale) {
+  return __hip_cvt_float_to_fp8(a * inv_scale, fp8_type::__default_saturation,
+                                fp8_type::__default_interpret);
+}
+
+// floatx2 -> fp8x2 (inv_scale version)
+template <>
+__inline__ __device__ uint16_t
+scaled_vec_conversion_inv<uint16_t, float2>(const float2& a, float inv_scale) {
+  float2 scaled = {a.x * inv_scale, a.y * inv_scale};
+  return __hip_cvt_float2_to_fp8x2(scaled, fp8_type::__default_saturation,
+                                   fp8_type::__default_interpret);
+}
+
+// floatx4 -> fp8x4 (inv_scale version)
+template <>
+__inline__ __device__ uint32_t
+scaled_vec_conversion_inv<uint32_t, float4>(const float4& a, float inv_scale) {
+  union {
+    uint16_t ui16[2];
+    uint32_t ui32;
+  } tmp;
+  tmp.ui16[0] =
+      scaled_vec_conversion_inv<uint16_t, float2>({a.x, a.y}, inv_scale);
+  tmp.ui16[1] =
+      scaled_vec_conversion_inv<uint16_t, float2>({a.z, a.w}, inv_scale);
+  return tmp.ui32;
+}
+
+// half -> fp8 (inv_scale version)
+template <>
+__inline__ __device__ uint8_t scaled_vec_conversion_inv<uint8_t, uint16_t>(
+    const uint16_t& a, float inv_scale) {
+  return __hip_cvt_float_to_fp8(
+      __half2float(*reinterpret_cast<const __half*>(&a)) * inv_scale,
+      fp8_type::__default_saturation, fp8_type::__default_interpret);
+}
+
+// halfx2 -> fp8x2 (inv_scale version)
+template <>
+__inline__ __device__ uint16_t scaled_vec_conversion_inv<uint16_t, uint32_t>(
+    const uint32_t& a, float inv_scale) {
+  union {
+    uint32_t ui32;
+    __half2 h2;
+  } tmp;
+  tmp.ui32 = a;
+  float2 f2 = __half22float2(tmp.h2);
+  float2 scaled = {f2.x * inv_scale, f2.y * inv_scale};
+  return __hip_cvt_float2_to_fp8x2(scaled, fp8_type::__default_saturation,
+                                   fp8_type::__default_interpret);
+}
+
+// halfx4 -> fp8x4 (inv_scale version)
+template <>
+__inline__ __device__ uint32_t
+scaled_vec_conversion_inv<uint32_t, uint2>(const uint2& a, float inv_scale) {
+  union {
+    uint16_t ui16[2];
+    uint32_t ui32;
+  } tmp;
+  tmp.ui16[0] = scaled_vec_conversion_inv<uint16_t, uint32_t>(a.x, inv_scale);
+  tmp.ui16[1] = scaled_vec_conversion_inv<uint16_t, uint32_t>(a.y, inv_scale);
+  return tmp.ui32;
+}
+
+// halfx8 -> fp8x8 (inv_scale version)
+template <>
+__inline__ __device__ uint2
+scaled_vec_conversion_inv<uint2, uint4>(const uint4& a, float inv_scale) {
+  uint2 res;
+  res.x = scaled_vec_conversion_inv<uint32_t, uint2>({a.x, a.y}, inv_scale);
+  res.y = scaled_vec_conversion_inv<uint32_t, uint2>({a.z, a.w}, inv_scale);
+  return res;
+}
+
+// bf16 -> fp8 (inv_scale version)
+template <>
+__inline__ __device__ uint8_t
+scaled_vec_conversion_inv<uint8_t, __hip_bfloat16>(const __hip_bfloat16& a,
+                                                   float inv_scale) {
+  return __hip_cvt_float_to_fp8(__bfloat162float(a) * inv_scale,
+                                fp8_type::__default_saturation,
+                                fp8_type::__default_interpret);
+}
+
+// bf16x2 -> fp8x2 (inv_scale version)
+template <>
+__inline__ __device__ uint16_t
+scaled_vec_conversion_inv<uint16_t, __hip_bfloat162>(const __hip_bfloat162& a,
+                                                     float inv_scale) {
+  float2 f2 = {__bfloat162float(a.x), __bfloat162float(a.y)};
+  float2 scaled = {f2.x * inv_scale, f2.y * inv_scale};
+  return __hip_cvt_float2_to_fp8x2(scaled, fp8_type::__default_saturation,
+                                   fp8_type::__default_interpret);
+}
+
+// bf16x4 -> fp8x4 (inv_scale version)
+template <>
+__inline__ __device__ uint32_t scaled_vec_conversion_inv<uint32_t, bf16_4_t>(
+    const bf16_4_t& a, float inv_scale) {
+  union {
+    uint16_t ui16[2];
+    uint32_t ui32;
+  } tmp;
+  tmp.ui16[0] = scaled_vec_conversion_inv<uint16_t, __hip_bfloat162>({a.x, a.y},
+                                                                     inv_scale);
+  tmp.ui16[1] = scaled_vec_conversion_inv<uint16_t, __hip_bfloat162>({a.z, a.w},
+                                                                     inv_scale);
+  return tmp.ui32;
+}
+
+// bf16x8 -> fp8x8 (inv_scale version)
+template <>
+__inline__ __device__ uint2
+scaled_vec_conversion_inv<uint2, bf16_8_t>(const bf16_8_t& a, float inv_scale) {
+  uint2 res;
+  res.x = scaled_vec_conversion_inv<uint32_t, bf16_4_t>({a.x, a.y, a.z, a.w},
+                                                        inv_scale);
+  res.y = scaled_vec_conversion_inv<uint32_t, bf16_4_t>({a.a, a.b, a.c, a.d},
+                                                        inv_scale);
+  return res;
+}
+
   #endif  // ENABLE_FP8
 
 template <typename Tout, typename Tin, Fp8KVCacheDataType kv_dt>
@@ -628,6 +765,21 @@ __inline__ __device__ Tout scaled_convert(const Tin& x, const float scale) {
   #ifdef ENABLE_FP8
   if constexpr (kv_dt == Fp8KVCacheDataType::kFp8E4M3) {
     return scaled_vec_conversion<Tout, Tin>(x, scale);
+  }
+  #endif
+  assert(false);
+  return {};  // Squash missing return statement warning
+}
+
+// Inverse-scale version of scaled_convert for FP8 quantization (HP -> FP8)
+// Uses multiplication by inv_scale instead of division by scale
+// This avoids per-element division for better performance.
+template <typename Tout, typename Tin, Fp8KVCacheDataType kv_dt>
+__inline__ __device__ Tout scaled_convert_inv(const Tin& x,
+                                              const float inv_scale) {
+  #ifdef ENABLE_FP8
+  if constexpr (kv_dt == Fp8KVCacheDataType::kFp8E4M3) {
+    return scaled_vec_conversion_inv<Tout, Tin>(x, inv_scale);
   }
   #endif
   assert(false);
