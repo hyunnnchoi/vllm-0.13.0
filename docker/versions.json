@@ -1,0 +1,71 @@
+{
+  "$schema": "./versions.schema.json",
+  "_comment": "Centralized version manifest for vLLM Docker builds. This file is the single source of truth for all pinned versions used in Dockerfiles and build scripts. Third-party packagers can parse this file instead of regex-parsing Dockerfiles.",
+
+  "cuda": {
+    "version": "12.9.1",
+    "version_major_minor": "12.9",
+    "min_supported": "12.4",
+    "arch_list": "7.0 7.5 8.0 8.9 9.0 10.0 12.0"
+  },
+
+  "python": {
+    "version": "3.12",
+    "supported": ["3.10", "3.11", "3.12", "3.13"]
+  },
+
+  "torch": {
+    "version": "2.9.1",
+    "cuda_arch_list": "7.0 7.5 8.0 8.9 9.0 10.0 12.0"
+  },
+
+  "flashinfer": {
+    "version": "0.5.3",
+    "cubin": "0.5.3",
+    "jit_cache": "0.5.3"
+  },
+
+  "bitsandbytes": {
+    "x86_64": "0.46.1",
+    "arm64": "0.42.0"
+  },
+
+  "openai_server_extras": {
+    "timm": ">=1.0.17",
+    "runai_model_streamer": ">=0.15.3",
+    "accelerate": "latest",
+    "hf_transfer": "latest",
+    "modelscope": "latest"
+  },
+
+  "extensions": {
+    "deepgemm": {
+      "repo": "https://github.com/deepseek-ai/DeepGEMM.git",
+      "ref": "594953acce41793ae00a1233eb516044d604bcb6",
+      "min_cuda": "12.8",
+      "torch_cuda_arch_list": "9.0a 10.0a"
+    },
+    "pplx_kernels": {
+      "repo": "https://github.com/ppl-ai/pplx-kernels",
+      "ref": "12cecfd",
+      "torch_cuda_arch_list": "9.0a 10.0a"
+    },
+    "deepep": {
+      "repo": "https://github.com/deepseek-ai/DeepEP",
+      "ref": "73b6ea4",
+      "torch_cuda_arch_list": "9.0a 10.0a"
+    }
+  },
+
+  "system": {
+    "gdrcopy_cuda_version": "12.8",
+    "nvshmem_version": "3.3.24",
+    "sccache_version": "0.8.1",
+    "gcc_version": "10"
+  },
+
+  "base_images": {
+    "build": "nvidia/cuda:${cuda.version}-devel-ubuntu20.04",
+    "runtime": "nvidia/cuda:${cuda.version}-base-ubuntu22.04"
+  }
+}
