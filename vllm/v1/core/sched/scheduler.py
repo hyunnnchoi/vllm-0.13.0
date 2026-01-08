@@ -28,6 +28,9 @@ from vllm.v1.core.sched.output import (CachedRequestData, NewRequestData,
 from vllm.v1.core.sched.request_queue import (SchedulingPolicy,
                                               create_request_queue)
 from vllm.v1.core.sched.utils import check_stop, remove_all
+from vllm.v1.core.sched.scheduler_logger import (
+    SchedulerLogger, WaitingReason, create_scheduler_logger,
+    is_scheduler_logging_enabled)
 from vllm.v1.engine import (EngineCoreEventType, EngineCoreOutput,
                             EngineCoreOutputs)
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -176,6 +179,11 @@ class Scheduler(SchedulerInterface):
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
 
+        # Initialize scheduler logger for detailed metrics collection
+        self.scheduler_logger: Optional[SchedulerLogger] = (
+            create_scheduler_logger()
+        )
+
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -204,6 +212,11 @@ class Scheduler(SchedulerInterface):
 
         # For logging.
         scheduled_timestamp = time.monotonic()
+
+        # Scheduler logging: begin iteration
+        scheduler_actions: list[str] = []
+        if self.scheduler_logger is not None:
+            self.scheduler_logger.begin_iteration()
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -277,6 +290,12 @@ class Scheduler(SchedulerInterface):
                     if self.log_stats:
                         preempted_req.record_event(
                             EngineCoreEventType.PREEMPTED, scheduled_timestamp)
+
+                    # Scheduler logging: record preemption
+                    if self.scheduler_logger is not None:
+                        self.scheduler_logger.on_request_preempted(
+                            preempted_req)
+                        scheduler_actions.append("preempt")
 
                     self.waiting.prepend_request(preempted_req)
                     preempted_reqs.append(preempted_req)
@@ -508,10 +527,33 @@ class Scheduler(SchedulerInterface):
                 if self.log_stats:
                     request.record_event(EngineCoreEventType.SCHEDULED,
                                          scheduled_timestamp)
+
+                # Scheduler logging: record request scheduled
+                is_first_schedule = request.status == RequestStatus.WAITING
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
+                    if self.scheduler_logger is not None:
+                        self.scheduler_logger.on_request_scheduled(
+                            request,
+                            is_first_schedule=True,
+                            kv_cache_blocks=len(
+                                req_to_new_blocks.get(request.request_id,
+                                    self.kv_cache_manager.create_empty_block_list()
+                                ).blocks[0]) if req_to_new_blocks else 0
+                        )
+                        scheduler_actions.append("admit_new")
                 elif request.status == RequestStatus.PREEMPTED:
                     scheduled_resumed_reqs.append(request)
+                    if self.scheduler_logger is not None:
+                        self.scheduler_logger.on_request_scheduled(
+                            request,
+                            is_first_schedule=False,
+                            kv_cache_blocks=len(
+                                req_to_new_blocks.get(request.request_id,
+                                    self.kv_cache_manager.create_empty_block_list()
+                                ).blocks[0]) if req_to_new_blocks else 0
+                        )
+                        scheduler_actions.append("resume")
                 else:
                     raise RuntimeError(
                         f"Invalid request status: {request.status}")
@@ -622,6 +664,36 @@ class Scheduler(SchedulerInterface):
         if events:
             batch = KVEventBatch(ts=time.time(), events=events)
             self.kv_event_publisher.publish(batch)
+
+        # Scheduler logging: end scheduling phase and record iteration
+        if self.scheduler_logger is not None:
+            self.scheduler_logger.end_scheduling_phase()
+
+            # Get waiting request IDs
+            waiting_request_ids = [
+                req.request_id for req in self.waiting.get_all_requests()
+            ]
+
+            # Calculate KV cache stats
+            # Subtract 1 to account for null block
+            kv_cache_total = self.kv_cache_manager.block_pool.num_gpu_blocks - 1
+            kv_cache_used = int(self.kv_cache_manager.usage * kv_cache_total)
+
+            # Add continue action if we have running requests
+            if scheduled_running_reqs and not scheduler_actions:
+                scheduler_actions.append("continue")
+
+            self.scheduler_logger.end_iteration(
+                running_requests=self.running,
+                waiting_request_ids=waiting_request_ids,
+                num_scheduled_tokens=num_scheduled_tokens,
+                preempted_request_ids=[r.request_id for r in preempted_reqs],
+                admitted_request_ids=[r.request_id for r in scheduled_new_reqs],
+                completed_request_ids=list(self.finished_req_ids),
+                kv_cache_used_blocks=kv_cache_used,
+                kv_cache_total_blocks=kv_cache_total,
+                scheduler_actions=scheduler_actions,
+            )
 
         self._update_after_schedule(scheduler_output)
         return scheduler_output
@@ -919,8 +991,23 @@ class Scheduler(SchedulerInterface):
 
             # Check for stop and update request status.
             if new_token_ids:
+                # Track if this is the first token for TTFT
+                was_first_token = (request.num_output_tokens == 0)
+
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids)
+
+                # Scheduler logging: record token generation
+                if self.scheduler_logger is not None and new_token_ids:
+                    for _ in new_token_ids:
+                        self.scheduler_logger.on_token_generated(req_id)
+
+                    # Record first token event
+                    if was_first_token and new_token_ids:
+                        self.scheduler_logger.on_first_token_generated(
+                            req_id,
+                            self.scheduler_logger.iteration_id
+                        )
 
             # Stop checking for pooler models.
             pooler_output = None
@@ -930,6 +1017,19 @@ class Scheduler(SchedulerInterface):
                                      pooler_output)
 
             if stopped:
+                # Scheduler logging: record request completion
+                if self.scheduler_logger is not None:
+                    kv_blocks = 0
+                    if hasattr(self.kv_cache_manager, 'get_blocks'):
+                        try:
+                            blocks = self.kv_cache_manager.get_blocks(req_id)
+                            if blocks and blocks.blocks:
+                                kv_blocks = len(blocks.blocks[0])
+                        except (KeyError, IndexError):
+                            pass
+                    self.scheduler_logger.on_request_completed(
+                        request, kv_cache_blocks=kv_blocks)
+
                 kv_transfer_params = self._free_request(request)
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
@@ -1100,6 +1200,10 @@ class Scheduler(SchedulerInterface):
         if self.log_stats:
             request.record_event(EngineCoreEventType.QUEUED)
 
+        # Scheduler logging: record request arrival
+        if self.scheduler_logger is not None:
+            self.scheduler_logger.on_request_arrived(request)
+
     def finish_requests(
         self,
         request_ids: Union[str, Iterable[str]],
@@ -1212,6 +1316,10 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
             self.connector.shutdown()
+
+        # Scheduler logging: shutdown and flush remaining data
+        if self.scheduler_logger is not None:
+            self.scheduler_logger.shutdown()
 
     ########################################################################
     # KV Connector Related Methods

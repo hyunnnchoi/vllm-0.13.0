@@ -77,6 +77,11 @@ class RequestQueue(ABC):
         """Iterate over the queue in reverse order."""
         pass
 
+    @abstractmethod
+    def get_all_requests(self) -> list[Request]:
+        """Get all requests in the queue as a list."""
+        pass
+
 
 class FCFSRequestQueue(deque[Request], RequestQueue):
     """A first-come-first-served queue that supports deque operations."""
@@ -135,6 +140,10 @@ class FCFSRequestQueue(deque[Request], RequestQueue):
         """Iterate over the queue in reverse order."""
         return super().__reversed__()
 
+    def get_all_requests(self) -> list[Request]:
+        """Get all requests in the queue as a list."""
+        return list(self)
+
 
 class PriorityRequestQueue(RequestQueue):
     """
@@ -169,15 +178,15 @@ class PriorityRequestQueue(RequestQueue):
 
     def prepend_request(self, request: Request) -> None:
         """Add a request to the queue according to priority policy.
-        
-        Note: In a priority queue, there is no concept of prepending to the 
+
+        Note: In a priority queue, there is no concept of prepending to the
         front. Requests are ordered by (priority, arrival_time)."""
         self.add_request(request)
 
     def prepend_requests(self, requests: RequestQueue) -> None:
         """Add all requests from another queue according to priority policy.
-        
-        Note: In a priority queue, there is no concept of prepending to the 
+
+        Note: In a priority queue, there is no concept of prepending to the
         front. Requests are ordered by (priority, arrival_time)."""
         for request in requests:
             self.add_request(request)
@@ -212,6 +221,10 @@ class PriorityRequestQueue(RequestQueue):
     def __reversed__(self) -> Iterator[Request]:
         """Iterate over the queue in reverse priority order."""
         return reversed(list(self))
+
+    def get_all_requests(self) -> list[Request]:
+        """Get all requests in the queue as a list."""
+        return [r for _, _, r in self._heap]
 
 
 def create_request_queue(policy: SchedulingPolicy) -> RequestQueue:
